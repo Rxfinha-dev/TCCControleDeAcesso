@@ -1,9 +1,6 @@
 // O jsdom não expõe TextEncoder/TextDecoder, usados pelo react-router.
 const { TextDecoder, TextEncoder } = require('node:util');
+// Nem os streams, usados pela conexão serial com o Arduino.
+const { ReadableStream, TextDecoderStream, WritableStream } = require('node:stream/web');
 
-Object.assign(globalThis, { TextEncoder, TextDecoder });
-
-// Nem as Web Streams, usadas pela conexão serial (leitor de digital simulado nos testes).
-const { ReadableStream, WritableStream, TextDecoderStream } = require('node:stream/web');
-
-Object.assign(globalThis, { ReadableStream, WritableStream, TextDecoderStream });
+Object.assign(globalThis, { TextEncoder, TextDecoder, ReadableStream, TextDecoderStream, WritableStream });
