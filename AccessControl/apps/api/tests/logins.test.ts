@@ -2,7 +2,7 @@ import { Prisma, type User } from '@prisma/client';
 import request from 'supertest';
 import { dateOnly } from '../src/lib/dates';
 import { isLoginEmail, loginEmail, randomPassword, usernameBase } from '../src/lib/logins';
-import { authHeader, buildTestApp, classGroup, makeStudent, school, schoolUser } from './helpers';
+import { VALID_TOKEN, authHeader, buildTestApp, classGroup, makeStudent, school, schoolUser } from './helpers';
 
 const teacher = {
   id: 8,
@@ -95,8 +95,13 @@ describe('Logins de professores', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.username).toBe('ana.prado@etec-jau');
-    expect(identity.passwords.get('auth-30')).toBe(res.body.password);
-    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 30 }, data: { mustChangePassword: true } });
+    // O usuário antigo do Supabase é apagado (as sessões abertas caem) e um novo nasce com a nova senha.
+    expect(identity.deleted).toEqual(['auth-30']);
+    expect(identity.created.get('ana.prado@etec-jau.helpus.invalid')).toBe(res.body.password);
+    expect(prisma.user.update).toHaveBeenCalledWith({
+      where: { id: 30 },
+      data: { authUserId: 'auth-ana.prado@etec-jau.helpus.invalid', mustChangePassword: true },
+    });
     expect(prisma.user.create).not.toHaveBeenCalled();
   });
 
@@ -191,7 +196,8 @@ describe('Logins de alunos', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.username).toBe('24001@etec-jau');
-    expect(identity.passwords.get('auth-30')).toBe(res.body.password);
+    expect(identity.deleted).toEqual(['auth-30']);
+    expect([...identity.created.values()]).toEqual([res.body.password]);
   });
 
   it('primeiro login do aluno usa o RM', async () => {
@@ -206,23 +212,99 @@ describe('Logins de alunos', () => {
 });
 
 describe('Troca de senha', () => {
-  it('o próprio usuário troca a senha e libera o acesso', async () => {
+  it('o próprio usuário troca a senha, libera o acesso e derruba as outras sessões', async () => {
     const user = existingLogin({ mustChangePassword: true });
     const { app, prisma, identity } = setup(user);
 
-    const res = await request(app).put('/api/auth/password').set('Authorization', authHeader()).send({ password: 'nova-senha-1' });
+    const res = await request(app)
+      .put('/api/auth/password')
+      .set('Authorization', authHeader())
+      .send({ currentPassword: 'senha-atual-1', password: 'nova-senha-1' });
+
+    expect(res.status).toBe(204);
+    expect(identity.checkedPasswords).toEqual([{ email: user.email, password: 'senha-atual-1' }]);
+    expect(identity.passwords.get('auth-30')).toBe('nova-senha-1');
+    expect(identity.signedOutOthers).toEqual([VALID_TOKEN]);
+    expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 30 }, data: { mustChangePassword: false } });
+  });
+
+  it('falha ao derrubar as outras sessões não desfaz a troca já feita', async () => {
+    const { app, prisma, identity } = setup(existingLogin({ mustChangePassword: true }));
+    identity.failSignOutOthers = true;
+
+    const res = await request(app)
+      .put('/api/auth/password')
+      .set('Authorization', authHeader())
+      .send({ currentPassword: 'senha-atual-1', password: 'nova-senha-1' });
 
     expect(res.status).toBe(204);
     expect(identity.passwords.get('auth-30')).toBe('nova-senha-1');
     expect(prisma.user.update).toHaveBeenCalledWith({ where: { id: 30 }, data: { mustChangePassword: false } });
   });
 
+  it('limita as tentativas de troca por usuário (força bruta da senha atual)', async () => {
+    const { app, identity } = setup(existingLogin({ id: 77, authUserId: 'auth-77' }));
+    const attempt = () =>
+      request(app)
+        .put('/api/auth/password')
+        .set('Authorization', authHeader())
+        .send({ currentPassword: 'chute', password: 'nova-senha-1' });
+
+    for (let index = 0; index < 5; index += 1) expect((await attempt()).status).toBe(400);
+    const blocked = await attempt();
+
+    expect(blocked.status).toBe(429);
+    expect(blocked.body).toEqual({ code: 'TOO_MANY_ATTEMPTS', message: expect.stringMatching(/^Muitas tentativas/) });
+    expect(identity.checkedPasswords).toHaveLength(5);
+  });
+
+  it('senha atual errada não troca a senha', async () => {
+    const { app, prisma, identity } = setup(existingLogin());
+
+    const res = await request(app)
+      .put('/api/auth/password')
+      .set('Authorization', authHeader())
+      .send({ currentPassword: 'outra-senha', password: 'nova-senha-1' });
+
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe('INVALID_CURRENT_PASSWORD');
+    expect(identity.passwords.size).toBe(0);
+    expect(identity.signedOutOthers).toEqual([]);
+    expect(prisma.user.update).not.toHaveBeenCalled();
+  });
+
+  it('sem a senha atual a troca é recusada', async () => {
+    const { app, identity } = setup(existingLogin());
+
+    const res = await request(app).put('/api/auth/password').set('Authorization', authHeader()).send({ password: 'nova-senha-1' });
+
+    expect(res.status).toBe(400);
+    expect(identity.checkedPasswords).toEqual([]);
+    expect(identity.passwords.size).toBe(0);
+  });
+
   it('senha curta é recusada', async () => {
     const { app, identity } = setup(existingLogin({ mustChangePassword: true }));
 
-    const res = await request(app).put('/api/auth/password').set('Authorization', authHeader()).send({ password: 'curta' });
+    const res = await request(app)
+      .put('/api/auth/password')
+      .set('Authorization', authHeader())
+      .send({ currentPassword: 'senha-atual-1', password: 'curta' });
 
     expect(res.status).toBe(400);
+    expect(identity.passwords.size).toBe(0);
+  });
+
+  it('escola e super admin não trocam a senha por aqui (usam o código por e-mail)', async () => {
+    const { app, identity } = setup();
+
+    const res = await request(app)
+      .put('/api/auth/password')
+      .set('Authorization', authHeader())
+      .send({ currentPassword: 'senha-atual-1', password: 'nova-senha-1' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe('PASSWORD_CHANGE_NOT_ALLOWED');
     expect(identity.passwords.size).toBe(0);
   });
 
@@ -287,5 +369,42 @@ describe('Código da escola', () => {
 
     expect(res.status).toBe(409);
     expect(res.body.code).toBe('SCHOOL_CODE_TAKEN');
+  });
+});
+
+describe('Excluir cadastro apaga o login', () => {
+  it('professor: apaga o usuário do Supabase', async () => {
+    const { app, prisma, identity } = setup();
+    prisma.teacher.findFirst.mockResolvedValue(teacher as never);
+    prisma.teachingAssignment.count.mockResolvedValue(0);
+    prisma.user.findFirst.mockResolvedValue({ authUserId: 'auth-30' } as never);
+
+    const res = await request(app).delete('/api/teachers/8').set('Authorization', authHeader());
+
+    expect(res.status).toBe(204);
+    expect(prisma.user.findFirst.mock.calls[0][0]!.where).toEqual({ teacherId: 8 });
+    expect(identity.deleted).toEqual(['auth-30']);
+  });
+
+  it('aluno: apaga o usuário do Supabase', async () => {
+    const { app, prisma, identity } = setup();
+    prisma.student.findFirst.mockResolvedValue(makeStudent({ photoKey: null }));
+    prisma.user.findFirst.mockResolvedValue({ authUserId: 'auth-31' } as never);
+
+    const res = await request(app).delete('/api/students/10').set('Authorization', authHeader());
+
+    expect(res.status).toBe(204);
+    expect(identity.deleted).toEqual(['auth-31']);
+  });
+
+  it('sem login, não chama o Supabase', async () => {
+    const { app, prisma, identity } = setup();
+    prisma.teacher.findFirst.mockResolvedValue(teacher as never);
+    prisma.teachingAssignment.count.mockResolvedValue(0);
+    prisma.user.findFirst.mockResolvedValue(null);
+
+    await request(app).delete('/api/teachers/8').set('Authorization', authHeader());
+
+    expect(identity.deleted).toEqual([]);
   });
 });
